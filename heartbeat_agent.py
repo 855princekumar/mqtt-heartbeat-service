@@ -52,6 +52,22 @@ CONNACK = {0: 'login accepted', 1: 'refused: protocol version', 2: 'refused: cli
            3: 'refused: broker unavailable', 4: 'refused: wrong username or password', 5: 'refused: not authorised'}
 PROBE_TIMEOUT = 8
 
+_getaddrinfo = socket.getaddrinfo
+
+
+def ipv4_first(*args, **kwargs):
+    """getaddrinfo with the IPv4 addresses first (the order within each family kept).
+    Public brokers publish IPv6 addresses too, and a site whose router hands out an IPv6
+    route that leads nowhere made every connection wait out each IPv6 address before
+    trying IPv4: the setup ran out of time and the agent never started. A site with only
+    IPv6 loses nothing: its IPv4 attempt fails at once (network unreachable)."""
+    return sorted(_getaddrinfo(*args, **kwargs), key=lambda r: r[0] != socket.AF_INET)
+
+
+def prefer_ipv4():
+    """From now on in this process, connections try IPv4 first (the probe and paho both
+    resolve through socket.getaddrinfo). Called by main() here and in setup.py."""
+    socket.getaddrinfo = ipv4_first
 
 def log(msg):
     print(f'heartbeat: {msg}', flush=True)
@@ -562,6 +578,7 @@ class Agent:
 
 
 def main():
+    prefer_ipv4()
     agent = Agent(load_identity())
     # systemd stop: finish the current beat, then disconnect cleanly (no last will).
     signal.signal(signal.SIGTERM, lambda *_: setattr(agent, 'running', False))

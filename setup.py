@@ -405,6 +405,7 @@ def ask_login(args):
 
 
 def main(argv=None):
+    ha.prefer_ipv4()
     ap = argparse.ArgumentParser(description='Set up the MQTT heartbeat agent on this node with a SenseHive join token.')
     g = ap.add_mutually_exclusive_group()
     g.add_argument('--check', metavar='TOKEN', help='only check a join token')

@@ -469,3 +469,15 @@ def test_a_changed_brokers_list_reconnects(tmp_path):
     agent.beat()
     agent.beat()
     assert FakeClient.instances[0].disconnected and agent.broker == 'mqtt.example.org'
+
+
+def test_ipv4_addresses_are_tried_first():
+    import socket
+
+    import heartbeat_agent as ha
+    real = ha._getaddrinfo
+    try:
+        ha._getaddrinfo = lambda *a, **k: [(socket.AF_INET6, 1, 6, '', ('::1', 1, 0, 0)), (socket.AF_INET, 1, 6, '', ('127.0.0.1', 1))]
+        assert [r[0] for r in ha.ipv4_first('broker', 8883)] == [socket.AF_INET, socket.AF_INET6]
+    finally:
+        ha._getaddrinfo = real
