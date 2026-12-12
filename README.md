@@ -6,7 +6,7 @@
 
 [![CI](https://github.com/855princekumar/mqtt-heartbeat-service/actions/workflows/ci.yml/badge.svg)](https://github.com/855princekumar/mqtt-heartbeat-service/actions/workflows/ci.yml)
 [![CodeQL](https://github.com/855princekumar/mqtt-heartbeat-service/actions/workflows/codeql.yml/badge.svg)](https://github.com/855princekumar/mqtt-heartbeat-service/actions/workflows/codeql.yml)
-![Release](https://img.shields.io/badge/release-v1.3.0-blue)
+![Release](https://img.shields.io/badge/release-v1.4.0-blue)
 ![License: MIT](https://img.shields.io/badge/license-MIT-green)
 ![Python 3.7+](https://img.shields.io/badge/python-3.7%2B-3776AB?logo=python&logoColor=white)
 ![paho-mqtt 1.6 and 2.x](https://img.shields.io/badge/paho--mqtt-1.6%20%7C%202.x-660066)
@@ -273,6 +273,59 @@ restart**:
 - updating the agent never overwrites a pushed `config.yaml`.
 
 Write it atomically when you can (write `config.yaml.new`, then `mv` it over).
+
+### A list of brokers (1.4.0)
+
+`brokers` lists up to 8 brokers in order. When it is there and not empty it
+wins over `broker`, `port` and `tls`; without it nothing changes.
+
+```yaml
+brokers:
+  - {host: fleet.example.com, port: 443, way: ws-tls, ws_path: /mqtt, login: true}   # private, over HTTPS
+  - {host: broker.hivemq.com, port: 8883}                                          # public fallbacks
+  - {host: broker.emqx.io, port: 8883}
+```
+
+| Key | Default | Meaning |
+|---|---|---|
+| `host` | (required) | the broker host name |
+| `way` | `tcp-tls` (`tcp` with `tls: false`) | its own way in: `tcp-tls`, `ws-tls`, `tcp` or `ws` |
+| `port` | the port of its way in `ports` | the port of its own way |
+| `tls` | `true` | must match `way` when both are set |
+| `ws_path` | the file's `ws_path` | the WebSocket path |
+| `ports` | the file's `ports` | other ports for this broker's ways |
+| `login` | `false` | `true`: send the `mqtt.env` login to this broker; `false`: connect with no login (public brokers) |
+
+How the agent picks one, **one broker at a time**:
+
+- It tries the brokers in order. On each it tries its own way first, then the
+  other ways (with `fallback`; only TLS ways with `require_tls`).
+- The first broker and way where a real login works carries the heartbeat. A
+  broker that refuses the login is left for the next one.
+- It stays on that broker while it works. At each new 10-minute topic window,
+  and after three beats without a connection, it starts again from the
+  **first** broker, so the primary carries the heartbeat again once it is back.
+- When no broker can be reached it keeps retrying, as with one broker.
+- Every switch is logged with the broker host, for example
+  `connected over tcp-tls (broker.hivemq.com:8883); the heartbeat goes through broker broker.hivemq.com (2 of 3)`.
+  `setup.py --test` checks each broker and says which one carries the heartbeat.
+
+**The login goes only where `login: true`.** The broker username and password
+are never sent to a broker with `login: false`, not by the agent and not by
+`setup.py --test` or `--set-credentials`. With a list, `--set-credentials`
+checks the new login only against brokers with `login: true` (none: it saves
+the login untested and says so).
+
+**Why a public broker is safe as a fallback:** every message is sealed with
+AES-256-GCM under the node's own key, so a stranger on the broker sees only
+opaque bytes and cannot forge or replay a heartbeat; topics are derived from a
+key and change every 10 minutes, so the fleet cannot be found or followed. Use
+TLS ways on public brokers so nobody on the path sees even the traffic.
+
+An agent older than 1.4.0 refuses a file with `brokers` and keeps its last good
+settings: update the agent before pushing a list. EdgeShell's
+`setup.py --merge-config` writes the list when the pushed file has one and
+removes it when the pushed file has none. A join token still names one broker.
 
 ## Operate
 

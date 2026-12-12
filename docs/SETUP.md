@@ -146,7 +146,7 @@ On the node:
 ```bash
 systemctl status edgeshell-heartbeat
 journalctl -u edgeshell-heartbeat -n 20
-# heartbeat: agent 1.2.0 for pi-node-01: broker.hivemq.com:8883 tls=on every 10s (config: ...)
+# heartbeat: agent 1.4.0 for pi-node-01: broker.hivemq.com:8883 tls=on every 10s (config: ...)
 ```
 
 In SenseHive: the node appears on the **Heartbeats** page as `online` within
@@ -262,6 +262,7 @@ ignored (with a log line) and the agent keeps its last good settings.
 | `port` | `8883` | 1 to 65535 |
 | `tls` | `true` | keep `true` on public brokers |
 | `interval` | `10` | 5 to 3600 seconds |
+| `brokers` | none | up to 8 brokers tried in order, one at a time (agent 1.4.0+, see the [README](../README.md#a-list-of-brokers-140)) |
 
 ## Uninstall
 

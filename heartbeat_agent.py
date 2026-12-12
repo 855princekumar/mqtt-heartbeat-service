@@ -10,7 +10,7 @@ Runs as a systemd service (edgeshell-heartbeat). Three files, all under
   mqtt.env     the broker username and password (HB_MQTT_USERNAME,
                HB_MQTT_PASSWORD; root:hbagent 0640). The same for every node
                of a fleet; a change is applied with a clean reconnect.
-  config.yaml  fleet-wide settings: broker, port, TLS, interval. No secrets,
+  config.yaml  fleet-wide settings: broker (or a list), port, TLS, interval. No secrets,
                so the same file can be pushed to every node. Hot reloaded:
                the agent checks it on every beat and applies a change without
                a restart (a new broker means a clean reconnect). A broken or
@@ -31,7 +31,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import heartbeat_protocol as hp  # noqa: E402
 
-__version__ = '1.3.0'
+__version__ = '1.4.0'
 # Its folder: HB_HOME, or APP_DATA when EdgeShell's esapp runs it (/opt/edgeshell/apps/heartbeat/data)
 HOME = os.environ.get('HB_HOME') or os.environ.get('APP_DATA') or '/opt/edgeshell-heartbeat'
 IDENTITY = os.path.join(HOME, 'agent.env')
@@ -40,8 +40,10 @@ CREDENTIALS = os.path.join(HOME, 'mqtt.env')
 
 DEFAULTS = {'broker': 'broker.hivemq.com', 'port': 8883, 'tls': True, 'interval': 10,
             'fallback': True, 'require_tls': False, 'ws_path': '/mqtt', 'prefer': '',
-            'ports': {'tcp-tls': 8883, 'ws-tls': 8884, 'tcp': 1883, 'ws': 8000}}
-CONNECTION_KEYS = ('broker', 'port', 'tls', 'fallback', 'require_tls', 'ws_path', 'ports', 'prefer')
+            'ports': {'tcp-tls': 8883, 'ws-tls': 8884, 'tcp': 1883, 'ws': 8000}, 'brokers': []}
+CONNECTION_KEYS = ('broker', 'port', 'tls', 'fallback', 'require_tls', 'ws_path', 'ports', 'prefer', 'brokers')
+MAX_BROKERS = 8
+BROKER_KEYS = ('host', 'port', 'tls', 'way', 'ws_path', 'ports', 'login')
 
 # The four ways an MQTT client reaches a broker, most secure first: (websocket, tls)
 TRANSPORTS = {'tcp-tls': (False, True), 'ws-tls': (True, True), 'tcp': (False, False), 'ws': (True, False)}
@@ -50,6 +52,22 @@ CONNACK = {0: 'login accepted', 1: 'refused: protocol version', 2: 'refused: cli
            3: 'refused: broker unavailable', 4: 'refused: wrong username or password', 5: 'refused: not authorised'}
 PROBE_TIMEOUT = 8
 
+_getaddrinfo = socket.getaddrinfo
+
+
+def ipv4_first(*args, **kwargs):
+    """getaddrinfo with the IPv4 addresses first (the order within each family kept).
+    Public brokers publish IPv6 addresses too, and a site whose router hands out an IPv6
+    route that leads nowhere made every connection wait out each IPv6 address before
+    trying IPv4: the setup ran out of time and the agent never started. A site with only
+    IPv6 loses nothing: its IPv4 attempt fails at once (network unreachable)."""
+    return sorted(_getaddrinfo(*args, **kwargs), key=lambda r: r[0] != socket.AF_INET)
+
+
+def prefer_ipv4():
+    """From now on in this process, connections try IPv4 first (the probe and paho both
+    resolve through socket.getaddrinfo). Called by main() here and in setup.py."""
+    socket.getaddrinfo = ipv4_first
 
 def log(msg):
     print(f'heartbeat: {msg}', flush=True)
@@ -123,8 +141,9 @@ def tls_context():
 def candidates(s):
     """(name, port, websocket, tls) to try, in order: `prefer` (the way setup.py found
     working), else the configured one (port and tls), then, with fallback on, the
-    others most secure first; with require_tls only TLS ones."""
-    base = 'tcp-tls' if s['tls'] else 'tcp'
+    others most secure first; with require_tls only TLS ones. A broker of a `brokers`
+    list sets its own base way (`way`)."""
+    base = s.get('way') or ('tcp-tls' if s['tls'] else 'tcp')
     port = lambda name: s['port'] if name == base else s['ports'][name]   # noqa: E731
     first = s.get('prefer') or base
     names = [first] + ([n for n in ORDER if n != first] if s['fallback'] else [])
@@ -236,6 +255,82 @@ def probe(host, port, tls, ws=False, ws_path='/mqtt', user=None, password=None, 
             pass
 
 
+def _host_ok(host):
+    return isinstance(host, str) and bool(host) and len(host) <= 253 and not any(c in host for c in ' /\\@:')
+
+
+def _port_ok(v):
+    return isinstance(v, int) and not isinstance(v, bool) and 1 <= v <= 65535
+
+
+def _ws_path_ok(path):
+    return isinstance(path, str) and path.startswith('/') and not any(c in path for c in ' \r\n')
+
+
+def _ports(given, base):
+    """`base` with the ways set in `given` changed, or ValueError."""
+    given = given if given is not None else {}
+    if not isinstance(given, dict) or not set(given) <= set(ORDER):
+        raise ValueError('ports may set tcp-tls, ws-tls, tcp and ws')
+    ports = dict(base, **given)
+    if not all(_port_ok(v) for v in ports.values()):
+        raise ValueError('ports must be 1 to 65535')
+    return ports
+
+
+def parse_broker(entry, s, n):
+    """One entry of `brokers`, checked and filled in: host, port, tls, way, ws_path,
+    ports, login. `s` holds the file's other settings (ws_path, ports, require_tls)."""
+    where = f'brokers entry {n}'
+    if not isinstance(entry, dict):
+        raise ValueError(f'{where} must be a mapping (host, port, tls, way, ws_path, ports, login)')
+    unknown = set(entry) - set(BROKER_KEYS)
+    if unknown:
+        raise ValueError(f'{where}: unknown keys: {", ".join(sorted(map(str, unknown)))}')
+    host = entry.get('host')
+    if not _host_ok(host):
+        raise ValueError(f'{where}: host must be a host name')
+    tls, way = entry.get('tls'), entry.get('way')
+    if tls is not None and not isinstance(tls, bool):
+        raise ValueError(f'{where}: tls must be true or false')
+    if way is not None and way not in ORDER:
+        raise ValueError(f'{where}: way must be one of tcp-tls, ws-tls, tcp, ws')
+    if way is None:
+        tls = True if tls is None else tls
+        way = 'tcp-tls' if tls else 'tcp'
+    elif tls is None:
+        tls = TRANSPORTS[way][1]
+    elif tls != TRANSPORTS[way][1]:
+        raise ValueError(f'{where}: tls {str(tls).lower()} does not match way {way}')
+    if s['require_tls'] and not tls:
+        raise ValueError(f'{where}: require_tls needs a TLS way (tcp-tls or ws-tls)')
+    path = entry.get('ws_path', s['ws_path'])
+    if not _ws_path_ok(path):
+        raise ValueError(f'{where}: ws_path must start with /')
+    try:
+        ports = _ports(entry.get('ports'), s['ports'])
+    except ValueError as e:
+        raise ValueError(f'{where}: {e}') from None
+    port = entry.get('port', ports[way])
+    if not _port_ok(port):
+        raise ValueError(f'{where}: port must be 1 to 65535')
+    ports[way] = port
+    login = entry.get('login', False)
+    if not isinstance(login, bool):
+        raise ValueError(f'{where}: login must be true or false')
+    return {'host': host, 'port': port, 'tls': tls, 'way': way, 'ws_path': path, 'ports': ports, 'login': login}
+
+
+def brokers(s):
+    """The brokers to try, in order, each as settings for candidates() plus `login`
+    (send the mqtt.env login to it or not). Without a `brokers` list: the one
+    `broker`, with the login when mqtt.env has one (as before 1.4.0)."""
+    if not s.get('brokers'):
+        return [dict(s, login=True, rank=1)]
+    return [dict(s, broker=b['host'], port=b['port'], tls=b['tls'], way=b['way'], ws_path=b['ws_path'],
+                 ports=b['ports'], prefer='', login=b['login'], rank=n) for n, b in enumerate(s['brokers'], 1)]
+
+
 def parse_settings(text):
     """Validate config.yaml. Returns a full settings dict or raises ValueError;
     a file that does not validate is never applied."""
@@ -249,10 +344,9 @@ def parse_settings(text):
     if unknown:
         raise ValueError(f'unknown settings: {", ".join(sorted(unknown))}')
     out = dict(DEFAULTS, **data)
-    host = out['broker']
-    if not isinstance(host, str) or not host or len(host) > 253 or any(c in host for c in ' /\\@:'):
+    if not _host_ok(out['broker']):
         raise ValueError('broker must be a host name')
-    if not isinstance(out['port'], int) or isinstance(out['port'], bool) or not 1 <= out['port'] <= 65535:
+    if not _port_ok(out['port']):
         raise ValueError('port must be 1 to 65535')
     if not isinstance(out['tls'], bool):
         raise ValueError('tls must be true or false')
@@ -261,23 +355,30 @@ def parse_settings(text):
     for key in ('fallback', 'require_tls'):
         if not isinstance(out[key], bool):
             raise ValueError(f'{key} must be true or false')
-    path = out['ws_path']
-    if not isinstance(path, str) or not path.startswith('/') or any(c in path for c in ' \r\n'):
+    if not _ws_path_ok(out['ws_path']):
         raise ValueError('ws_path must start with /')
-    given = out['ports'] if out['ports'] is not None else {}
-    if not isinstance(given, dict) or not set(given) <= set(ORDER):
-        raise ValueError('ports may set tcp-tls, ws-tls, tcp and ws')
-    ports = dict(DEFAULTS['ports'], **given)
-    if not all(isinstance(v, int) and not isinstance(v, bool) and 1 <= v <= 65535 for v in ports.values()):
-        raise ValueError('ports must be 1 to 65535')
-    out['ports'] = ports
+    out['ports'] = _ports(out['ports'], DEFAULTS['ports'])
     if out['require_tls'] and not out['tls']:
         raise ValueError('require_tls needs tls: true')
     if out['prefer'] is None:                        # "prefer:" with nothing after it
         out['prefer'] = ''
     if out['prefer'] not in ('',) + ORDER:
         raise ValueError('prefer must be empty or one of tcp-tls, ws-tls, tcp, ws')
+    given = out['brokers'] if out['brokers'] is not None else []      # "brokers:" with nothing after it
+    if not isinstance(given, list):
+        raise ValueError('brokers must be a list')
+    if len(given) > MAX_BROKERS:
+        raise ValueError(f'brokers may list at most {MAX_BROKERS}')
+    out['brokers'] = [parse_broker(b, out, n) for n, b in enumerate(given, 1)]
     return out
+
+
+def show(key, value):
+    """A setting for a log line; a broker list as host:port (way, login) in order."""
+    if key != 'brokers':
+        return value
+    return ', '.join(f"{b['host']}:{b['port']} ({b['way']}{', login' if b['login'] else ''})"
+                     for b in value) or 'none (the one broker)'
 
 
 class SettingsFile:
@@ -335,10 +436,10 @@ class Agent:
         self.settings_file.check()
         self.credentials = credentials or CredentialsFile()
         self.credentials.check()
-        self.refused_logged = False
+        self.refused_logged = set()                         # brokers whose refused login was logged
         self.settings = dict(self.settings_file.current)
         self.client, self.win, self.session, self.seq, self.topic = None, None, None, 0, None
-        self.transport, self.down_beats = None, 0
+        self.transport, self.broker, self.down_beats = None, None, 0
         self.running = True
 
     def _msg(self, kind, tpc, t=None):
@@ -348,41 +449,57 @@ class Agent:
         return hp.seal(self.id['node_key'], self.id['kid'], tpc, body)
 
     def find_way(self):
-        """The first of the four ways in (configured first, then the fallbacks) where a real
-        login works. Refused logins stop the search: every way uses the same login."""
-        s, (user, password) = self.settings, self.credentials.current
-        tried = []
-        for name, port, ws, tls in candidates(s):
-            code, text = self.prober(s['broker'], port, tls, ws, s['ws_path'], user, password)
-            if code == 0:
-                if tried:
-                    log(f"broker reached over {name} (port {port}) after: {'; '.join(tried)}")
-                return name, port, ws, tls
-            if code > 0:
-                if not self.refused_logged:
-                    self.refused_logged = True
-                    log(f'broker {text} over {name}: check the username and password in mqtt.env')
-                raise Unreachable(text)
-            tried.append(f'{name} {port}: {text}')
+        """The first broker (in the order of `brokers`, or the one `broker`) and the first of
+        its ways in (its own way first, then the fallbacks) where a real login works. A
+        refused login ends the search on that broker (every way uses the same login) and
+        moves on to the next broker. The mqtt.env login goes only to a broker with login
+        true (always to the one `broker` when there is no list). Returns (broker settings,
+        way, port, websocket, tls)."""
+        user, password = self.credentials.current
+        many = len(brokers(self.settings)) > 1
+        tried, refused = [], None
+        for b in brokers(self.settings):
+            host = b['broker']
+            u, p = (user, password) if b['login'] else (None, None)
+            where = f'{host} ' if many else ''
+            for name, port, ws, tls in candidates(b):
+                code, text = self.prober(host, port, tls, ws, b['ws_path'], u, p)
+                if code == 0:
+                    if tried:
+                        log(f"broker {host} reached over {name} (port {port}) after: {'; '.join(tried)}")
+                    return b, name, port, ws, tls
+                if code > 0:
+                    if host not in self.refused_logged:
+                        self.refused_logged.add(host)
+                        log(f'broker {where}{text} over {name}: check the username and password in mqtt.env'
+                            + ('' if b['login'] or not many else ' (or set login: true for it)'))
+                    refused = text
+                    tried.append(f'{where}{name} {port}: {text}')
+                    break
+                tried.append(f'{where}{name} {port}: {text}')
+        if refused and not many:
+            raise Unreachable(refused)
         raise Unreachable('; '.join(tried))
 
     def connect(self):
-        """(Re)connect for the current topic window, with a signed last will, over the
-        best way that works now (a new window always tries the preferred way first)."""
+        """(Re)connect for the current topic window, with a signed last will, to the first
+        broker and way that work now (a new window always starts again from the first
+        broker and its own way, so the primary is used again once it is back)."""
         self.disconnect()
         s = self.settings
-        name, port, ws, tls = self.find_way()
+        b, name, port, ws, tls = self.find_way()
+        host = b['broker']
         self.win = hp.window(self.clock())
         tpc = hp.topic(self.id['topic_key'], self.win)
         self.session = round(self.clock(), 3)
         cid = 'hb-' + os.urandom(6).hex()                   # random id: the broker never learns the node name
         c = self.factory(cid, transport='websockets') if ws else self.factory(cid)
         if ws:
-            c.ws_set_options(path=s['ws_path'])
+            c.ws_set_options(path=b['ws_path'])
         if tls:
             c.tls_set_context(tls_context())                # system CA store, certificate verified, TLS 1.2+
         user, password = self.credentials.current
-        if user:
+        if user and b['login']:                             # never to a broker with login false
             c.username_pw_set(user, password)
         c.will_set(tpc, self._msg('lwt', tpc, t=self.session), qos=1, retain=False)
         c.reconnect_delay_set(min_delay=2, max_delay=60)
@@ -392,17 +509,20 @@ class Agent:
             # an automatic reconnect), or the message would be dropped.
             code = getattr(rc, 'value', rc) or 0
             if code == 0:
-                self.refused_logged = False
+                self.refused_logged.discard(host)
                 client.publish(tpc, self._msg('birth', tpc), qos=1, retain=False)
-            elif not self.refused_logged:                            # once, not on every retry
-                self.refused_logged = True
-                log(f'broker refused the connection (code {code}): check the username and password in mqtt.env')
+            elif host not in self.refused_logged:                    # once, not on every retry
+                self.refused_logged.add(host)
+                log(f'broker {host} refused the connection (code {code}): check the username and password in mqtt.env')
         c.on_connect = on_connect
-        c.connect(s['broker'], port, keepalive=max(15, s['interval'] * 2))
+        c.connect(host, port, keepalive=max(15, s['interval'] * 2))
         c.loop_start()
-        if name != self.transport:
-            log(f'connected over {name} ({s["broker"]}:{port})')
-        self.client, self.topic, self.transport, self.down_beats = c, tpc, name, 0
+        if (host, name) != (self.broker, self.transport):
+            n = len(brokers(s))
+            log(f'connected over {name} ({host}:{port})' +
+                (f'; the heartbeat goes through broker {host} ({b["rank"]} of {n})'
+                 if n > 1 else ''))
+        self.client, self.topic, self.transport, self.broker, self.down_beats = c, tpc, name, host, 0
 
     def disconnect(self):
         if self.client:
@@ -417,13 +537,13 @@ class Agent:
         """Apply a changed config.yaml or mqtt.env without stopping."""
         if self.credentials.check():
             log('broker login changed: reconnecting')
-            self.refused_logged = False
+            self.refused_logged.clear()
             self.disconnect()
         new = self.settings_file.check()
         if not new:
             return
         reconnect = any(new[k] != self.settings[k] for k in CONNECTION_KEYS)
-        log('settings reloaded: ' + ', '.join(f'{k}={new[k]}' for k in sorted(new) if new[k] != self.settings[k]))
+        log('settings reloaded: ' + ', '.join(f'{k}={show(k, new[k])}' for k in sorted(new) if new[k] != self.settings[k]))
         self.settings = new
         if reconnect:
             self.disconnect()                               # the next beat connects to the new broker
@@ -436,7 +556,8 @@ class Agent:
         connected = getattr(self.client, 'is_connected', lambda: True)()
         self.down_beats = 0 if connected else self.down_beats + 1
         if self.down_beats >= self.STUCK_BEATS:             # paho keeps retrying the same way: find another
-            log(f'no connection for {self.down_beats} beats over {self.transport}; looking for another way in')
+            log(f'no connection for {self.down_beats} beats over {self.transport} to {self.broker}; '
+                'looking for another way in, from the first broker')
             self.connect()
             return
         self.client.publish(self.topic, self._msg('hb', self.topic), qos=0, retain=False)
@@ -457,13 +578,18 @@ class Agent:
 
 
 def main():
+    prefer_ipv4()
     agent = Agent(load_identity())
     # systemd stop: finish the current beat, then disconnect cleanly (no last will).
     signal.signal(signal.SIGTERM, lambda *_: setattr(agent, 'running', False))
     s = agent.settings
-    log(f"agent {__version__} for {agent.id['node']}: {s['broker']}:{s['port']} "
-        f"tls={'on' if s['tls'] else 'off'} login={'yes' if agent.credentials.current[0] else 'no'} "
-        f"every {s['interval']}s (config: {SETTINGS})")
+    if s['brokers']:
+        log(f"agent {__version__} for {agent.id['node']}: brokers in order {show('brokers', s['brokers'])} "
+            f"login={'yes' if agent.credentials.current[0] else 'no'} every {s['interval']}s (config: {SETTINGS})")
+    else:
+        log(f"agent {__version__} for {agent.id['node']}: {s['broker']}:{s['port']} "
+            f"tls={'on' if s['tls'] else 'off'} login={'yes' if agent.credentials.current[0] else 'no'} "
+            f"every {s['interval']}s (config: {SETTINGS})")
     agent.run()
 
 
