@@ -294,3 +294,105 @@ def test_the_agent_finds_its_folder_from_hb_home_or_app_data(monkeypatch):
     monkeypatch.delenv('HB_HOME')
     monkeypatch.delenv('APP_DATA')
     assert importlib.reload(ha).HOME == '/opt/edgeshell-heartbeat'
+
+
+# ---------------------------------------------------------------- a list of brokers
+
+BROKERS = ('brokers:\n'
+           '  - {host: fleet.example.com, port: 443, way: ws-tls, ws_path: /mqtt, login: true}\n'
+           '  - {host: broker.hivemq.com, port: 8883}\n'
+           '  - {host: broker.emqx.io, port: 8883}\n')
+
+
+def installed(tmp_path, monkeypatch, extra=''):
+    import heartbeat_agent as ha
+    monkeypatch.setattr(setup, 'DIR', str(tmp_path))
+    t = setup.read_token(token(broker='mqtt.example.com', port=8883, tls=True))
+    (tmp_path / 'config.yaml').write_text(setup.config_yaml(dict(setup.settings_for(t), prefer='ws-tls'), 10) + extra)
+    return ha
+
+
+def test_merge_config_writes_the_brokers_list_and_removes_it(tmp_path, monkeypatch, capsys):
+    ha = installed(tmp_path, monkeypatch)
+    new = tmp_path / 'base.yaml'
+    new.write_text('broker: mqtt.example.com\nport: 8883\ntls: true\ninterval: 30\n' + BROKERS)
+    assert setup.merge_config(str(new)) == 0
+    assert 'brokers in order fleet.example.com:443 (ws-tls, login)' in capsys.readouterr().out
+    s = ha.parse_settings((tmp_path / 'config.yaml').read_text())
+    assert s['brokers'] == ha.parse_settings(BROKERS)['brokers'] and s['prefer'] == 'ws-tls' and s['interval'] == 30
+    new.write_text('broker: mqtt.example.com\nport: 8883\ntls: true\ninterval: 30\n')
+    assert setup.merge_config(str(new)) == 0
+    text = (tmp_path / 'config.yaml').read_text()
+    assert 'brokers' not in text and ha.parse_settings(text)['brokers'] == []      # an older agent can read it again
+    new.write_text(BROKERS + '  - {host: x.example, login: maybe}\n')
+    assert setup.merge_config(str(new)) == 1                                       # refused like the agent refuses it
+    assert ha.parse_settings((tmp_path / 'config.yaml').read_text())['brokers'] == []
+
+
+def test_merge_config_refuses_a_plain_broker_on_a_require_tls_node(tmp_path, monkeypatch, capsys):
+    installed(tmp_path, monkeypatch)
+    cfg = tmp_path / 'config.yaml'
+    cfg.write_text(cfg.read_text().replace('require_tls: false', 'require_tls: true'))
+    new = tmp_path / 'base.yaml'
+    new.write_text('broker: mqtt.example.com\nbrokers: [{host: plain.example, way: tcp}]\n')
+    assert setup.merge_config(str(new)) == 1 and 'Not changed' in capsys.readouterr().out
+    assert 'plain.example' not in cfg.read_text() and not (tmp_path / 'config.yaml.new').exists()
+
+
+def record_logins(monkeypatch, up=()):
+    seen = []
+
+    def fake(host, port, tls, user, password, ws=False, ws_path='/mqtt', timeout=8):
+        seen.append((host, user, password))
+        return (0, 'login accepted') if host in up else (-1, 'not reachable')
+    monkeypatch.setattr(setup, 'mqtt_login', fake)
+    return seen
+
+
+def test_set_credentials_tests_the_login_only_on_brokers_with_login_true(tmp_path, monkeypatch, capsys):
+    installed(tmp_path, monkeypatch, BROKERS)
+    monkeypatch.setattr(setup.os, 'geteuid', lambda: 0, raising=False)
+    seen = record_logins(monkeypatch, up={'fleet.example.com'})
+    login = tmp_path / 'login.env'
+    login.write_text('HB_MQTT_USERNAME=admin\nHB_MQTT_PASSWORD=admin123\n')
+    assert setup.main(['--set-credentials', '--login-file', str(login)]) == 0
+    assert seen and {h for h, _, _ in seen} == {'fleet.example.com'}           # never sent to a public broker
+    assert 'HEARTBEAT_LOGIN_OK' in capsys.readouterr().out and 'admin123' in (tmp_path / 'mqtt.env').read_text()
+
+
+def test_set_credentials_with_no_login_broker_saves_without_sending_it_anywhere(tmp_path, monkeypatch, capsys):
+    installed(tmp_path, monkeypatch, 'brokers: [{host: broker.hivemq.com}, {host: broker.emqx.io}]\n')
+    monkeypatch.setattr(setup.os, 'geteuid', lambda: 0, raising=False)
+    seen = record_logins(monkeypatch, up={'broker.hivemq.com'})
+    login = tmp_path / 'login.env'
+    login.write_text('HB_MQTT_USERNAME=admin\nHB_MQTT_PASSWORD=admin123\n')
+    assert setup.main(['--set-credentials', '--login-file', str(login)]) == 0
+    out = capsys.readouterr().out
+    assert seen == [] and 'not tested and is sent to none of them' in out and 'HEARTBEAT_LOGIN_OK' in out
+    assert 'admin123' in (tmp_path / 'mqtt.env').read_text() and not login.exists()
+
+
+def test_set_credentials_without_a_list_tests_the_one_broker_as_before(tmp_path, monkeypatch, capsys):
+    installed(tmp_path, monkeypatch)
+    monkeypatch.setattr(setup.os, 'geteuid', lambda: 0, raising=False)
+    seen = record_logins(monkeypatch)
+    monkeypatch.setenv('HB_MQTT_USERNAME', 'admin')
+    monkeypatch.setenv('HB_MQTT_PASSWORD', 'admin123')
+    assert setup.main(['--set-credentials']) == 1
+    assert set(seen) == {('mqtt.example.com', 'admin', 'admin123')} and len(seen) == 4
+    assert 'mqtt.example.com cannot be reached on any way in' in capsys.readouterr().out
+
+
+def test_the_node_test_probes_each_broker_and_the_login_only_where_login_is_true(tmp_path, monkeypatch, capsys):
+    installed(tmp_path, monkeypatch, BROKERS)
+    (tmp_path / 'agent.env').write_text(setup.agent_env(setup.read_token(token())))
+    (tmp_path / 'mqtt.env').write_text(setup.login_env('admin', 'admin123'))
+    monkeypatch.setattr(setup.subprocess, 'call', lambda *a, **k: 0)
+    seen = record_logins(monkeypatch, up={'broker.hivemq.com'})
+    setup.test()
+    out = capsys.readouterr().out
+    assert {h for h, u, p in seen if u or p} == {'fleet.example.com'}
+    assert {h for h, _, _ in seen} == {'fleet.example.com', 'broker.hivemq.com', 'broker.emqx.io'}
+    assert 'broker 1 fleet.example.com (with the login): no way in works' in out
+    assert 'broker 2 broker.hivemq.com (without the login): reached over tcp-tls' in out
+    assert 'the heartbeat goes through broker.hivemq.com over tcp-tls' in out

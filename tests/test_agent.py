@@ -297,3 +297,175 @@ def test_a_connection_stuck_in_retries_finds_another_way(tmp_path):
     for _ in range(ha.Agent.STUCK_BEATS):
         agent.beat()
     assert agent.transport == 'ws-tls'                  # tcp-tls failed the new probe: the next way works
+
+
+# ---------------------------------------------------------------- a list of brokers, one at a time
+
+LIST = ['brokers:',
+        '  - {host: fleet.example.com, port: 443, way: ws-tls, ws_path: /mqtt, login: true}',
+        '  - {host: broker.hivemq.com, port: 8883}',
+        '  - {host: broker.emqx.io, port: 8883}']
+
+
+def test_a_brokers_list_is_read_and_filled_in():
+    s = ha.parse_settings(NL.join(LIST))
+    first, second = s['brokers'][0], s['brokers'][1]
+    assert first == {'host': 'fleet.example.com', 'port': 443, 'tls': True, 'way': 'ws-tls', 'ws_path': '/mqtt',
+                     'ports': dict(ha.DEFAULTS['ports'], **{'ws-tls': 443}), 'login': True}
+    assert second['way'] == 'tcp-tls' and second['tls'] is True and second['login'] is False
+    assert ha.parse_settings('brokers: [{host: b.example, tls: false}]')['brokers'][0]['way'] == 'tcp'
+    assert ha.parse_settings('brokers: [{host: b.example, way: ws}]')['brokers'][0]['tls'] is False
+    assert ha.parse_settings('ws_path: /x' + NL + 'brokers: [{host: b.example}]')['brokers'][0]['ws_path'] == '/x'
+    b = ha.parse_settings('brokers: [{host: b.example, ports: {tcp: 1884}}]')['brokers'][0]
+    assert b['ports']['tcp'] == 1884 and b['port'] == 8883
+    ways = ha.candidates(ha.brokers(s)[0])
+    assert [c[0] for c in ways] == ['ws-tls', 'tcp-tls', 'tcp', 'ws'] and ways[0][1] == 443
+
+
+def test_without_a_brokers_list_nothing_changes():
+    s = ha.parse_settings('broker: mqtt.example.org' + NL + 'port: 8884')
+    assert s['brokers'] == [] and ha.parse_settings('brokers:')['brokers'] == []
+    assert len(ha.brokers(s)) == 1 and ha.brokers(s)[0]['broker'] == 'mqtt.example.org'
+    assert ha.candidates(ha.brokers(s)[0]) == ha.candidates(s)
+
+
+@pytest.mark.parametrize('text, err', [
+    ('brokers: [{host: evil.example/topic}]', 'host must be'),
+    ('brokers: [{host: user@host}]', 'host must be'),
+    ('brokers: [{port: 8883}]', 'host must be'),
+    ('brokers: [' + ', '.join('{host: b%d.example}' % i for i in range(9)) + ']', 'at most 8'),
+    ('brokers: [{host: b.example, way: quic}]', 'way must be'),
+    ('brokers: [{host: b.example, user: admin}]', 'unknown keys: user'),
+    ('brokers: [{host: b.example, port: 0}]', 'port must be'),
+    ('brokers: [{host: b.example, port: "443"}]', 'port must be'),
+    ('brokers: [{host: b.example, tls: yes please}]', 'tls must be'),
+    ('brokers: [{host: b.example, way: ws-tls, tls: false}]', 'does not match'),
+    ('brokers: [{host: b.example, login: "yes"}]', 'login must be'),
+    ('brokers: [{host: b.example, ws_path: mqtt}]', 'ws_path'),
+    ('brokers: [{host: b.example, ports: {quic: 1}}]', 'ports may set'),
+    ('brokers: [b.example]', 'must be a mapping'),
+    ('brokers: b.example', 'must be a list'),
+    ('require_tls: true' + NL + 'brokers: [{host: b.example, way: tcp}]', 'require_tls needs a TLS way'),
+])
+def test_a_bad_brokers_entry_refuses_the_whole_file(text, err):
+    with pytest.raises(ValueError, match=err):
+        ha.parse_settings(text)
+
+
+class Brokers:
+    """A prober for several brokers: `up` hosts accept, `refuse` hosts refuse the login."""
+
+    def __init__(self, up=(), refuse=()):
+        self.up, self.refuse, self.calls = set(up), set(refuse), []
+
+    def __call__(self, host, port, tls, ws, path, user, password):
+        self.calls.append((host, port, user, password))
+        if host in self.refuse:
+            return 4, 'refused: wrong username or password'
+        return (0, 'login accepted') if host in self.up else (-1, 'not reachable (TimeoutError)')
+
+
+class LoginClient(WsClient):
+    def username_pw_set(self, user, password):
+        self.login = (user, password)
+
+
+def list_agent(tmp_path, prober, now, login=True):
+    cfg = tmp_path / 'config.yaml'
+    write(cfg, LIST)
+    creds = tmp_path / 'mqtt.env'
+    if login:
+        write(creds, ['HB_MQTT_USERNAME=admin', 'HB_MQTT_PASSWORD=admin123'])
+    FakeClient.instances.clear()
+    return ha.Agent(identity(), settings_file=ha.SettingsFile(str(cfg)), client_factory=LoginClient,
+                    clock=lambda: now[0], credentials=ha.CredentialsFile(str(creds)), prober=prober)
+
+
+def test_a_bad_brokers_list_keeps_the_last_good_settings(tmp_path):
+    agent = list_agent(tmp_path, Brokers(up={'fleet.example.com'}), [1_800_000_000.0])
+    agent.beat()
+    write(tmp_path / 'config.yaml', LIST + ['  - {host: b.example, way: nope}'])
+    agent.beat()
+    assert [b['host'] for b in agent.settings['brokers']] == ['fleet.example.com', 'broker.hivemq.com', 'broker.emqx.io']
+    assert len(FakeClient.instances) == 1
+
+
+def test_the_first_broker_down_means_the_second_carries_the_heartbeat(tmp_path, capsys):
+    net = Brokers(up={'broker.hivemq.com', 'broker.emqx.io'})
+    agent = list_agent(tmp_path, net, [1_800_000_000.0])
+    agent.beat()
+    c = FakeClient.instances[-1]
+    assert (c.host, c.port, agent.broker, agent.transport) == ('broker.hivemq.com', 8883, 'broker.hivemq.com', 'tcp-tls')
+    assert {h for h, *_ in net.calls} == {'fleet.example.com', 'broker.hivemq.com'}   # the third is not needed
+    assert hp.open_message(MASTER, *c.published[0])['k'] == 'birth'
+    assert 'heartbeat goes through broker broker.hivemq.com (2 of 3)' in capsys.readouterr().out
+
+
+def test_a_refused_login_on_one_broker_moves_on_to_the_next(tmp_path):
+    net = Brokers(up={'broker.hivemq.com'}, refuse={'fleet.example.com'})
+    agent = list_agent(tmp_path, net, [1_800_000_000.0])
+    agent.beat()
+    assert [h for h, *_ in net.calls] == ['fleet.example.com', 'broker.hivemq.com']   # one try on the refusing one
+    assert agent.broker == 'broker.hivemq.com'
+
+
+def test_the_login_goes_only_to_brokers_with_login_true(tmp_path):
+    net = Brokers(up={'broker.hivemq.com'})
+    agent = list_agent(tmp_path, net, [1_800_000_000.0])
+    agent.beat()
+    assert ('fleet.example.com', 'admin', 'admin123') in {(h, u, p) for h, _, u, p in net.calls}
+    assert all(u is None and p is None for h, _, u, p in net.calls if h != 'fleet.example.com')
+    assert not hasattr(FakeClient.instances[-1], 'login')          # the public broker never sees it
+    net.up.add('fleet.example.com')
+    agent.disconnect()
+    agent.beat()
+    c = FakeClient.instances[-1]
+    assert c.host == 'fleet.example.com' and c.login == ('admin', 'admin123') and c.ws_path == '/mqtt'
+    assert c.transport == 'websockets' and c.port == 443
+
+
+def test_it_stays_on_the_working_broker_and_goes_back_to_the_first_at_the_next_window(tmp_path):
+    now = [hp.WINDOW * 3_000_000 + 1.0]
+    net = Brokers(up={'broker.hivemq.com'})
+    agent = list_agent(tmp_path, net, now)
+    agent.beat()
+    assert agent.broker == 'broker.hivemq.com'
+    net.up.add('fleet.example.com')                                # the primary is back
+    probes = len(net.calls)
+    for _ in range(5):
+        now[0] += 10
+        agent.beat()
+    assert agent.broker == 'broker.hivemq.com' and len(net.calls) == probes and len(FakeClient.instances) == 1
+    now[0] += hp.WINDOW                                            # a new topic window: from the first broker again
+    agent.beat()
+    assert agent.broker == 'fleet.example.com' and FakeClient.instances[-1].host == 'fleet.example.com'
+    assert FakeClient.instances[0].disconnected                     # a clean switch, no last will
+
+
+def test_a_stuck_connection_searches_again_from_the_first_broker(tmp_path):
+    net = Brokers(up={'broker.emqx.io'})
+    agent = list_agent(tmp_path, net, [1_800_000_000.0])
+    agent.beat()
+    assert agent.broker == 'broker.emqx.io'
+    net.up = {'fleet.example.com'}
+    FakeClient.instances[-1].connected = False
+    for _ in range(ha.Agent.STUCK_BEATS):
+        agent.beat()
+    assert agent.broker == 'fleet.example.com'
+
+
+def test_no_broker_in_the_list_reachable_raises_and_names_each(tmp_path):
+    agent = list_agent(tmp_path, Brokers(), [1_800_000_000.0], login=False)
+    with pytest.raises(ha.Unreachable, match='fleet.example.com ws-tls 443.*broker.hivemq.com tcp-tls 8883.*broker.emqx.io'):
+        agent.connect()
+    assert agent.client is None
+
+
+def test_a_changed_brokers_list_reconnects(tmp_path):
+    net = Brokers(up={'broker.hivemq.com', 'mqtt.example.org'})
+    agent = list_agent(tmp_path, net, [1_800_000_000.0])
+    agent.beat()
+    write(tmp_path / 'config.yaml', ['brokers: [{host: mqtt.example.org}]'])
+    agent.beat()
+    agent.beat()
+    assert FakeClient.instances[0].disconnected and agent.broker == 'mqtt.example.org'

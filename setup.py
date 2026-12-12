@@ -115,6 +115,9 @@ def config_yaml(t, interval):
                   'prefer: ' + (t['prefer'] or "''"), 'fallback: true',
                   f"require_tls: {'true' if t.get('require_tls') else 'false'}",
                   f"ws_path: {t.get('ws_path', '/mqtt')}", f'ports: {{{ports}}}']
+    if t.get('brokers'):                                 # only when there is a list: older agents refuse the key
+        lines += ['# brokers in order: the first that works carries the heartbeat (back to the first every 10 minutes)',
+                  'brokers:'] + ['  - ' + json.dumps(b, separators=(', ', ': ')) for b in t['brokers']]
     return '\n'.join(lines) + '\n'
 
 
@@ -267,8 +270,9 @@ def current_settings():
 
 
 def merge_config(path):
-    """New fleet values (broker, port, tls, interval) into config.yaml, keeping this
-    node's preferred way in and ports unless the broker itself changed."""
+    """New fleet values (broker, port, tls, interval, and the brokers list) into
+    config.yaml, keeping this node's preferred way in and ports unless the broker itself
+    changed. A push with a brokers list writes it; a push without one removes it."""
     try:
         with open(path) as f:
             new = ha.parse_settings(f.read())
@@ -284,17 +288,25 @@ def merge_config(path):
     if old is None:
         print('NOT_INSTALLED')
         return 3
-    merged = dict(old, broker=new['broker'], port=new['port'], tls=new['tls'], interval=new['interval'])
+    merged = dict(old, broker=new['broker'], port=new['port'], tls=new['tls'], interval=new['interval'],
+                  brokers=new['brokers'])
     if (old['broker'], old['port'], old['tls']) != (new['broker'], new['port'], new['tls']):
         merged['prefer'] = ''                            # another broker: the agent finds its way in again
         merged['ports'] = dict(merged['ports'], **{('tcp-tls' if new['tls'] else 'tcp'): new['port']})
     tmp = os.path.join(DIR, 'config.yaml.new')
     write_private(tmp, config_yaml(merged, merged['interval']), 0o600)
-    ha.parse_settings(open(tmp).read())                  # never leave a file the agent would refuse
+    try:
+        with open(tmp) as f:
+            ha.parse_settings(f.read())                  # never leave a file the agent would refuse
+    except ValueError as e:
+        os.remove(tmp)
+        print(f'Not changed: the new settings do not fit this node ({e})')
+        return 1
     share_with_agent(tmp)                                # the agent's user reads it, whatever the umask
     os.replace(tmp, os.path.join(DIR, 'config.yaml'))
     print(f"CONFIG_PUSHED broker {merged['broker']}:{merged['port']} tls={'on' if merged['tls'] else 'off'} "
-          f"every {merged['interval']}s, way in {merged['prefer'] or 'found by the agent'}")
+          f"every {merged['interval']}s, way in {merged['prefer'] or 'found by the agent'}"
+          + (f", brokers in order {ha.show('brokers', merged['brokers'])}" if merged['brokers'] else ''))
     return 0
 
 
@@ -347,12 +359,27 @@ def test():
         user = password = None
         check(False, 'broker login set (mqtt.env missing: sudo python3 setup.py --set-credentials)')
     s = current_settings()
-    if s:
+    if s and not s['brokers']:
         rows = checkpoints(s, user, password)
         for name, port, code, text in rows:
             print(f"{'ok    ' if code == 0 else 'info  '}way {name:<8} port {port:<6} {text}")
         working = [r for r in rows if r[2] == 0]
         check(bool(working), f"broker {s['broker']}: " + (f'reached over {working[0][0]}' if working else 'no way in works'))
+    elif s:
+        carrier = None
+        for b in ha.brokers(s):                          # the login only to brokers with login: true
+            host = b['broker']
+            rows = checkpoints(b, *((user, password) if b['login'] else (None, None)))
+            for name, port, code, text in rows:
+                print(f"{'ok    ' if code == 0 else 'info  '}broker {host} way {name:<8} port {port:<6} {text}")
+            working = [r for r in rows if r[2] == 0]
+            print(f"{'ok    ' if working else 'info  '}broker {b['rank']} {host} "
+                  f"({'with' if b['login'] else 'without'} the login): "
+                  + (f'reached over {working[0][0]}' if working else 'no way in works'))
+            if working and carrier is None:
+                carrier = (host, working[0][0])
+        check(carrier is not None, 'brokers: ' + (f'the heartbeat goes through {carrier[0]} over {carrier[1]}'
+                                                  if carrier else 'no broker in the list can be reached'))
     else:
         check(False, 'config.yaml readable')
     ok = all(results)
@@ -386,7 +413,7 @@ def main(argv=None):
     g.add_argument('--set-credentials', action='store_true', help='only change the broker username and password')
     g.add_argument('--uninstall', action='store_true', help='remove the agent from this node')
     g.add_argument('--merge-config', metavar='FILE',
-                   help='apply broker, port, tls and interval from FILE (EdgeShell), keeping the way in found here')
+                   help='apply broker, port, tls, interval and brokers from FILE (EdgeShell), keeping the way in found here')
     ap.add_argument('--token-file', help='read the join token from this file, deleted after a good install')
     ap.add_argument('--login-file', help='read HB_MQTT_USERNAME and HB_MQTT_PASSWORD from this file, deleted after use')
     ap.add_argument('--require-tls', action='store_true', help='never fall back to plain MQTT')
@@ -426,11 +453,20 @@ def main(argv=None):
         if not s:
             print('Not changed: the agent is not installed here (no config.yaml).')
             return 1
-        rows = checkpoints(s, user, password)
+        targets = [b for b in ha.brokers(s) if b['login']]   # never to a broker with login: false
+        if not targets:
+            write_login(user, password)
+            if a.login_file:
+                os.remove(a.login_file)
+            print('No broker in config.yaml has login: true, so the login was not tested and is sent to none of them.')
+            print(f'HEARTBEAT_LOGIN_OK: login for {user!r} saved; brokers with login: true use it.')
+            return 0
+        rows = [r for b in targets for r in checkpoints(b, user, password)]
         if not any(r[2] == 0 for r in rows):
             print_checkpoints(rows)
             refused = next((r[3] for r in rows if r[2] > 0), None)
-            why = f'the broker {refused}' if refused else f"{s['broker']} cannot be reached on any way in"
+            hosts = ', '.join(b['broker'] for b in targets)
+            why = f'the broker {refused}' if refused else f'{hosts} cannot be reached on any way in'
             print(f'Not changed: {why}. The old login stays.')
             return 1
         write_login(user, password)
