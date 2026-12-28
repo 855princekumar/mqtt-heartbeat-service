@@ -18,7 +18,8 @@
 [![Works with EdgeShell](https://img.shields.io/badge/works%20with-EdgeShell-1a56db)](https://github.com/855princekumar/edgeshell)
 
 A tiny worker for every edge node. It tells a receiver **"this node is alive"**
-every 10 seconds over a **public MQTT broker**, encrypted and authenticated, and
+every 10 seconds over MQTT (your own broker first, public brokers as fallbacks
+since 1.4.0), encrypted and authenticated, and
 leaves an MQTT **last will** so the receiver also learns when the node drops.
 It needs no VPN, no inbound port and no per-node setup on the receiver.
 
@@ -298,6 +299,21 @@ brokers:
 
 How the agent picks one, **one broker at a time**:
 
+```mermaid
+flowchart LR
+    A[Agent on the node] -->|1. try first| P[(Private broker<br/>login: true)]
+    A -.->|2. if it fails| H[(Public broker 2<br/>no login)]
+    A -.->|3. if that fails| E[(Public broker 3<br/>no login)]
+    P --> S[SenseHive<br/>subscribes to every broker]
+    H --> S
+    E --> S
+    S -->|read-only API| ES[EdgeShell node cards,<br/>uptime and SLA]
+    A -. every 10 min window,<br/>or 3 missed beats .-> P
+```
+
+Every message is sealed the same way on every broker, so SenseHive accepts a
+heartbeat from whichever broker carried it, and the node shows one state.
+
 - It tries the brokers in order. On each it tries its own way first, then the
   other ways (with `fallback`; only TLS ways with `require_tls`).
 - The first broker and way where a real login works carries the heartbeat. A
@@ -362,6 +378,10 @@ python tests/live_check.py --broker broker.hivemq.com
 |---|---|
 | [EdgeShell](https://github.com/855princekumar/edgeshell) | Fleet control plane: installs this agent, shows heartbeat status, uptime and SLA |
 | [SenseHive](https://github.com/855princekumar/sense-hive) | The receiver: verifies heartbeats, finds nodes by itself, read-only API; also logs MQTT topics on a dashboard |
+| [StreamBridge](https://github.com/855princekumar/streambridge) | RTSP camera relay, installed on nodes as an EdgeShell app |
+| [edge-intelligence](https://github.com/855princekumar/edge-intelligence) | Fleet analytics and reports; reads heartbeat history as one of its health signals |
+| [host-guard](https://github.com/855princekumar/host-guard) | Security envelope for the server and nodes |
+| [edge-redteam](https://github.com/855princekumar/edge-redteam) | Shared attacks and release gates for the ecosystem's repositories |
 | [OpenRemoteGUI](https://github.com/855princekumar/OpenRemoteGUI) | Browser remote desktop on nodes |
 | [Pi Fleet Emulator](https://github.com/855princekumar/pi-fleet-emulator) | Emulated Raspberry Pi fleet for testing |
 
