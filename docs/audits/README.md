@@ -8,9 +8,10 @@ tag `v1.5.0`), containing this exact line:
 Open confirmed findings: 0
 ```
 
-The workflow [release-gate.yml](../../.github/workflows/release-gate.yml) runs
+The `audit-gate` job in [ci.yml](../../.github/workflows/ci.yml) runs
 edge-redteam's shared release audit gate on every `v*` tag and fails when the
-file is missing or the line is not there. The same check runs locally:
+file is missing or the line is not there. The `release` job needs it, so no
+GitHub release is published without the report. The same check runs locally:
 
 ```bash
 python -m edge_redteam audit-gate --version 1.5.0 --dir docs/audits

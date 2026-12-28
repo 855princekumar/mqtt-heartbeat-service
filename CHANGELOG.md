@@ -5,10 +5,12 @@
 - CI: edge-redteam 0.2.0 `mqtt` pack (`redteam.yml`) against a disposable
   Mosquitto set up as recommended for a private broker
   (`ci/mosquitto-private.conf`, login required, throwaway login made at run
-  time). Local run: 4 stopped, 0 gaps, 0 failed. It tests the broker setup,
-  not the agent (no listening port).
-- CI: release audit gate (`release-gate.yml`) on `v*` tags: each release needs
-  `docs/audits/X.Y.Z.md` with `Open confirmed findings: 0`.
+  time and given to the pack, so its checks run past the login). Local run:
+  2 stopped, 2 known gaps (no message size limit, no connection rate limit),
+  0 failed. It tests the broker setup, not the agent (no listening port).
+- CI: release audit gate in `ci.yml` on `v*` tags; the GitHub release job
+  needs it, so a release needs `docs/audits/X.Y.Z.md` with
+  `Open confirmed findings: 0`.
 - Docs: `docs/SECURITY-TESTING.md`, `docs/audits/README.md`.
 
 ## 1.4.0 (2026-12-12)
