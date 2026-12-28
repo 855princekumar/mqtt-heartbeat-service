@@ -1,0 +1,27 @@
+name: Release audit gate
+
+# A tag v* needs docs/audits/X.Y.Z.md with the exact line
+# "Open confirmed findings: 0" (edge-redteam's shared gate).
+# See docs/audits/README.md and docs/SECURITY-TESTING.md.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to check, e.g. 1.5.0 or v1.5.0"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  audit-gate:
+    name: Audit report has zero open findings
+    uses: 855princekumar/edge-redteam/.github/workflows/release-audit.yml@v0.2.0
+    with:
+      version: ${{ inputs.version || github.ref_name }}
+      audits_dir: docs/audits
+      edge_redteam_ref: v0.2.0
