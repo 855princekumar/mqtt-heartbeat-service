@@ -23,10 +23,10 @@ permissions:
 jobs:
   mqtt-pack:
     name: mqtt pack against the recommended private broker
-    uses: 855princekumar/edge-redteam/.github/workflows/attack-packs.yml@v0.2.0
+    uses: 855princekumar/edge-redteam/.github/workflows/attack-packs.yml@6e707fbcda2b47eb007b06e5b9a27fb883446396   # v0.2.0
     with:
       packs: mqtt
       target: 127.0.0.1:1883
       profile: ci/redteam.json
       start_command: bash ci/start-private-broker.sh 1883
-      edge_redteam_ref: v0.2.0
+      edge_redteam_ref: 6e707fbcda2b47eb007b06e5b9a27fb883446396   # v0.2.0
