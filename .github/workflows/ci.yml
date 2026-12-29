@@ -3,7 +3,9 @@ name: CI
 # Every change: unit tests on the Python versions edge nodes run (Raspberry Pi
 # OS Bullseye ships 3.9, Bookworm 3.11) with paho-mqtt 1.x and 2.x, a real
 # broker end to end (Mosquitto), a real systemd install with hot reload,
-# static and secret scans. A tag v* publishes a GitHub release with the files.
+# static and secret scans. A tag v* publishes a GitHub release with the files,
+# only once the release audit gate passes (docs/audits/X.Y.Z.md with
+# "Open confirmed findings: 0", see docs/audits/README.md).
 
 on:
   push:
@@ -205,10 +207,19 @@ jobs:
       - name: Tokens in bulk, setup over SSH, wrong and new passwords, test mode
         run: python agent/tests/bulk_e2e.py --sensehive-dir sense-hive/version-1.0
 
+  audit-gate:
+    name: Release audit gate (docs/audits, zero open findings)
+    if: startsWith(github.ref, 'refs/tags/v')
+    uses: 855princekumar/edge-redteam/.github/workflows/release-audit.yml@v0.2.0
+    with:
+      version: ${{ github.ref_name }}
+      audits_dir: docs/audits
+      edge_redteam_ref: v0.2.0
+
   release:
     name: GitHub release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [lint, secrets, test, broker, install, install-no-systemd, join, bulk]
+    needs: [lint, secrets, test, broker, install, install-no-systemd, join, bulk, audit-gate]
     runs-on: ubuntu-24.04
     permissions:
       contents: write

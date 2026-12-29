@@ -1,0 +1,32 @@
+name: Red team (edge-redteam)
+
+# The agent has no listening port and no web UI, so there is nothing on the
+# agent itself to attack over the network. What is tested here is the broker
+# setup the README recommends for a private broker (`login: true` in the
+# brokers list): a disposable Mosquitto on 127.0.0.1 with
+# ci/mosquitto-private.conf (login required, no anonymous access) and a
+# throwaway login generated at run time. edge-redteam's `mqtt` pack runs
+# against it; any failed defense fails this check.
+#
+# The existing end-to-end test in ci.yml keeps its own anonymous local broker.
+# See docs/SECURITY-TESTING.md.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  mqtt-pack:
+    name: mqtt pack against the recommended private broker
+    uses: 855princekumar/edge-redteam/.github/workflows/attack-packs.yml@v0.2.0
+    with:
+      packs: mqtt
+      target: 127.0.0.1:1883
+      profile: ci/redteam.json
+      start_command: bash ci/start-private-broker.sh 1883
+      edge_redteam_ref: v0.2.0
