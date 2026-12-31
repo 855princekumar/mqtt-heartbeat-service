@@ -8,9 +8,9 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-import paho.mqtt.client as mqtt  # noqa: E402
+import paho.mqtt.client as mqtt
 
-import heartbeat_agent as ha  # noqa: E402
+import heartbeat_agent as ha
 
 
 def main(host, port):
