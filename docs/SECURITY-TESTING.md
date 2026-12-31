@@ -127,3 +127,20 @@ edge-redteam audit-gate --version 1.5.0 --dir docs/audits
 ```
 
 See [docs/audits/README.md](audits/README.md) for what a release audit holds.
+
+## The agent as a TLS client (edge-redteam 0.3.0)
+
+The agent connects out to public brokers over TLS, so the question that matters is whether it
+would talk to a broker it should not trust. edge-redteam's `tls` pack plays the broker on
+127.0.0.1 with test certificates; `ci/tls_client.py` connects with the agent's own settings
+(`heartbeat_agent.tls_context`: the system CA store, the certificate and host name verified,
+TLS 1.2 or newer). Each attack first checks that the agent accepts a certificate it should
+(the control), then that it refuses a bad one.
+
+| Attack | Result (local run, 1 January 2027) | Why it was refused |
+| --- | --- | --- |
+| TLS-SELF-SIGNED | stopped | unknown certificate authority |
+| TLS-EXPIRED | stopped | certificate expired |
+| TLS-WRONG-HOST | stopped | certificate for another host name |
+
+It runs in `redteam.yml` (`tls-pack`) on every pull request and push to main.
