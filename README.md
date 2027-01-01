@@ -367,6 +367,7 @@ or the internet is away. Troubleshooting: [docs/SETUP.md](docs/SETUP.md#troubles
 | Bulk SSH tool end to end | SenseHive makes tokens in bulk, `tools/bulk_setup.py` sets up three real systemd nodes over SSH against a broker that requires a login, SenseHive shows them online, an unreachable node is reported, a wrong password is refused and the old login stays, a new password reaches every node without a restart |
 | Bandit, gitleaks, CodeQL, lint | no risky code, no secrets in history |
 | Red team ([edge-redteam](https://github.com/855princekumar/edge-redteam) `mqtt` pack) | a disposable Mosquitto set up as recommended for a private broker (login required) refuses anonymous clients, and with a throwaway login shows its known gaps (no size or connection limits); this tests the broker setup, not the agent, which has no listening port |
+| Red team (`tls` pack) | the agent's own TLS connection, played against a fake broker, refuses a self-signed, an expired and a wrong-host certificate after accepting a valid one |
 | Release audit gate (tags) | the GitHub release is published only when `docs/audits/X.Y.Z.md` exists with zero open findings |
 
 Against the real public broker (optional, outside CI):
