@@ -3,3 +3,11 @@ updates:
   - package-ecosystem: github-actions
     directory: /
     schedule: {interval: weekly}
+    groups:
+      # CodeQL's init and analyze must be the same version: one pull request for both.
+      codeql:
+        patterns: ["github/codeql-action*"]
+      # Everything else in one pull request too, so CI runs once instead of once per action.
+      actions:
+        patterns: ["*"]
+        exclude-patterns: ["github/codeql-action*"]
